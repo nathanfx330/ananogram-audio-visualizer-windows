@@ -1,8 +1,7 @@
 // ./lib/main.dart
 //
 // Ananogram (Flutter port) -- app shell, live visualizer platform,
-// transport, device selection, settings, and export UI. Linux
-// desktop target.
+// transport, device selection, settings, and export UI.
 //
 // Launch from the project root: exports land in export/ relative to
 // the working directory, each with a .json bake-record sidecar.
@@ -13,6 +12,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -219,6 +219,7 @@ class _AnanogramHomeState extends State<AnanogramHome> with SingleTickerProvider
 
   @override
   void onWindowClose() async {
+    await _playback?.stop();
     if (_exporting && _cancelToken != null) {
       setState(() {
         _statusMessage = 'Emergency teardown... killing encoders before exit.';
@@ -239,7 +240,9 @@ class _AnanogramHomeState extends State<AnanogramHome> with SingleTickerProvider
       _devices = devs;
       _selectedDevice = devs.isNotEmpty ? devs.first : null;
       if (pb == null) {
-        _statusMessage = 'No playback backend (paplay/aplay not found). Export still works.';
+        _statusMessage = Platform.isWindows
+            ? 'Preview audio requires ffplay on PATH.'
+            : 'No playback backend (paplay/aplay not found). Export still works.';
       }
     });
   }
@@ -335,6 +338,16 @@ class _AnanogramHomeState extends State<AnanogramHome> with SingleTickerProvider
   // ---------------- LOAD ----------------
 
   Future<String?> _pickFile() async {
+    if (Platform.isWindows) {
+      final XFile? file = await openFile(acceptedTypeGroups: [
+        const XTypeGroup(
+          label: 'Audio files',
+          extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a', 'aac', 'opus', 'wma'],
+        ),
+        const XTypeGroup(label: 'All files'),
+      ]);
+      return file?.path;
+    }
     for (final List<String> attempt in [
       ['zenity', '--file-selection', '--title=Select Audio File', '--file-filter=Audio | *.wav *.mp3 *.flac *.ogg *.m4a'],
       ['kdialog', '--getopenfilename', '.', 'Audio (*.wav *.mp3)'],
@@ -371,13 +384,23 @@ class _AnanogramHomeState extends State<AnanogramHome> with SingleTickerProvider
   }
 
   Future<void> _loadAudio() async {
-    final String? path = await _pickFile();
-    if (path == null || path.isEmpty) return;
+    final String? selectedPath;
+    try {
+      selectedPath = await _pickFile();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _statusMessage = 'Could not open the file picker: $e');
+      }
+      return;
+    }
+    final String? path = selectedPath;
+    if (!mounted || path == null || path.isEmpty) return;
 
     await _stopPlayback();
+    if (!mounted) return;
     setState(() {
       _loading = true;
-      _statusMessage = 'Loading ${path.split('/').last}...';
+      _statusMessage = 'Loading ${File(path).uri.pathSegments.last}...';
     });
 
     try {
@@ -421,16 +444,21 @@ class _AnanogramHomeState extends State<AnanogramHome> with SingleTickerProvider
   Future<void> _startPlayback() async {
     final Float32List? audio = _audio;
     if (audio == null || _playback == null) return;
-    _playStartPos = _currentTime;
-    _playStartWall = DateTime.now();
-    await _playback!.play(
-      audio,
-      _sampleRate,
-      startSample: (_currentTime * _sampleRate).toInt(),
-      volume: _volume,
-      device: _selectedDevice,
-    );
-    setState(() => _playing = true);
+    try {
+      await _playback!.play(
+        audio,
+        _sampleRate,
+        startSample: (_currentTime * _sampleRate).toInt(),
+        volume: _volume,
+        device: _selectedDevice,
+      );
+      if (!mounted || !_playback!.isPlaying) return;
+      _playStartPos = _currentTime;
+      _playStartWall = DateTime.now();
+      setState(() => _playing = true);
+    } catch (e) {
+      if (mounted) setState(() => _statusMessage = 'Playback failed: $e');
+    }
   }
 
   Future<void> _stopPlayback() async {

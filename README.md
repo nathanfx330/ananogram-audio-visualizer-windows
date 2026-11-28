@@ -235,8 +235,9 @@ Then navigate to http://localhost:5000 in your browser.
 
 Current Limitations
 
-  - Linux only
-  - Export pipeline depends on POSIX named FIFOs (mkfifo)
+  - Linux and Windows x64 desktop targets
+  - Linux export uses POSIX named FIFOs (mkfifo)
+  - Windows export streams frames to FFmpeg over stdin
   - FFmpeg required
   - NVENC support is experimental
 
@@ -260,10 +261,10 @@ Requirements
 
 Required
 
-  - Linux
   - Flutter Desktop
   - FFmpeg available on PATH
-  - POSIX FIFO support (mkfifo)
+  - Linux: POSIX FIFO support (mkfifo)
+  - Windows: see windows/README.md for build and playback setup
 
 Optional
 

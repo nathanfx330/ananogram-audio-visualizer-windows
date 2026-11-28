@@ -80,6 +80,7 @@
 // copy). Backpressure is preserved twice over: the OS pipe blocks the
 // writer when FFmpeg falls behind, and the render loop keeps at most
 // _maxFramesInFlight un-acked frames, so RAM stays bounded.
+// Windows uses FFmpeg stdin with one outstanding write.
 //
 // RASTER-THREAD SCHEDULING (GPU path):
 // After the pipe fix, profiling showed render at ~44 ms/frame at 720p
@@ -367,10 +368,12 @@ class FrameExporter {
     required VideoExportFormat format,
     required int workerCount,
     bool allowNvenc = false,
+    bool? pipeFramesThroughStdin,
     void Function(int done, int total)? onProgress,
     void Function(String status)? onStatus,
     ExportCancelToken? cancelToken,
   }) async {
+    final bool useStdin = pipeFramesThroughStdin ?? Platform.isWindows;
     if (!await _isFfmpegAvailable()) {
       return const ExportResult(
         success: false, cancelled: false, framesWritten: 0, outputPath: '',
@@ -410,6 +413,7 @@ class FrameExporter {
         frameCount: frameCount,
         project: project,
         workerCount: workerCount,
+        useStdin: useStdin,
         useNvenc: useNvenc,
         h264Codec: h264Codec,
         h264Preset: h264Preset,
@@ -429,24 +433,29 @@ class FrameExporter {
 
     // --- Create the FIFO FFmpeg will read video from ---
     final String fifoPath = '$exportDir/.ananogram_fifo_$pid';
-    try {
-      final File f = File(fifoPath);
-      if (f.existsSync()) f.deleteSync();
-      final ProcessResult mk = await Process.run('mkfifo', [fifoPath]);
-      if (mk.exitCode != 0) {
-        return ExportResult(
-          success: false, cancelled: false, framesWritten: 0, outputPath: '',
-          error: 'mkfifo failed: ${mk.stderr}',
-        );
+    void deleteFifo() {
+      if (useStdin) return;
+      try {
+        File(fifoPath).deleteSync();
+      } on FileSystemException {
+        // It may not have been created.
       }
-    } catch (e) {
-      return ExportResult(
-        success: false, cancelled: false, framesWritten: 0, outputPath: '',
-        error: 'mkfifo unavailable: $e',
-      );
     }
 
-    // Raw RGBA video from the FIFO, audio from the source file.
+    if (!useStdin) {
+      try {
+        deleteFifo();
+        final ProcessResult mk = await Process.run('mkfifo', [fifoPath]);
+        if (mk.exitCode != 0) throw Exception(mk.stderr);
+      } catch (e) {
+        return ExportResult(
+          success: false, cancelled: false, framesWritten: 0, outputPath: '',
+          error: 'Could not create FFmpeg FIFO: $e',
+        );
+      }
+    }
+
+    // Raw RGBA video from the pipe, audio from the source file.
     final List<String> args = [
       '-y',
       '-v', 'error',
@@ -456,7 +465,7 @@ class FrameExporter {
       '-pix_fmt', 'rgba',
       '-s', '${width}x${height}',
       '-framerate', '$fps',
-      '-i', fifoPath,   // Input 0: FIFO (Video)
+      '-i', useStdin ? 'pipe:0' : fifoPath, // Input 0: Video
       '-i', sourcePath, // Input 1: Source File (Audio)
     ];
 
@@ -550,7 +559,7 @@ class FrameExporter {
     }
 
     // --- Spawn writer isolate (it blocks opening the FIFO) ---
-    final ReceivePort fromWriter = ReceivePort();
+    final ReceivePort? fromWriter = useStdin ? null : ReceivePort();
     final Completer<SendPort> portC = Completer<SendPort>();
     final Completer<void> readyC = Completer<void>();
     final Completer<void> doneC = Completer<void>();
@@ -558,7 +567,7 @@ class FrameExporter {
     int pendingAcks = 0;
     Completer<void>? ackSlot;
 
-    fromWriter.listen((dynamic msg) {
+    fromWriter?.listen((dynamic msg) {
       if (msg is SendPort) {
         if (!portC.isCompleted) portC.complete(msg);
       } else if (msg == 'ready') {
@@ -578,11 +587,21 @@ class FrameExporter {
       }
     });
 
-    final Isolate writerIsolate =
-        await Isolate.spawn(_fifoWriterMain, (fifoPath, fromWriter.sendPort));
-
-    // --- Start FFmpeg (opens the FIFO read end, releasing the writer) ---
-    final Process proc = await Process.start('ffmpeg', args);
+    final Process proc;
+    try {
+      proc = await Process.start('ffmpeg', args);
+    } catch (e) {
+      fromWriter?.close();
+      deleteFifo();
+      return ExportResult(
+        success: false, cancelled: false, framesWritten: 0, outputPath: '',
+        error: 'Could not start FFmpeg: $e',
+      );
+    }
+    unawaited(proc.stdout.drain<void>());
+    if (useStdin) {
+      unawaited(proc.stdin.done.then<void>((_) {}, onError: (Object _) {}));
+    }
 
     bool procDead = false;
     final Completer<int> exitC = Completer<int>();
@@ -592,31 +611,35 @@ class FrameExporter {
     }));
 
     final StringBuffer errBuf = StringBuffer();
-    proc.stderr.transform(utf8.decoder).listen(errBuf.write);
+    final Future<void> stderrDone =
+        proc.stderr.transform(const Utf8Decoder(allowMalformed: true)).forEach(errBuf.write);
 
-    // Cleanup helper: tear down FFmpeg, writer isolate, and the FIFO.
+    Isolate? writerIsolate;
     Future<void> teardown() async {
       try {
         proc.kill(ProcessSignal.sigterm);
       } catch (_) {}
       // If the writer is still blocked opening the FIFO (FFmpeg never
       // attached), briefly open the read end to release it.
-      if (!readyC.isCompleted) {
+      if (writerIsolate != null && !readyC.isCompleted) {
         try {
           final RandomAccessFile r =
               File(fifoPath).openSync(mode: FileMode.read);
           r.closeSync();
         } catch (_) {}
       }
-      writerIsolate.kill(priority: Isolate.immediate);
-      fromWriter.close();
-      try {
-        final File f = File(fifoPath);
-        if (f.existsSync()) f.deleteSync();
-      } catch (_) {}
+      writerIsolate?.kill(priority: Isolate.immediate);
+      fromWriter?.close();
+      deleteFifo();
+      await exitC.future;
     }
 
-    final SendPort toWriter = await portC.future;
+    SendPort? toWriter;
+    final Timer? cancelWhileWriting = useStdin && cancelToken != null
+        ? Timer.periodic(const Duration(milliseconds: 100), (_) {
+            if (cancelToken.isCancelled && !procDead) proc.kill();
+          })
+        : null;
 
     viz.reset();
     final VizCompositor compositor = VizCompositor(width: width, height: height);
@@ -663,16 +686,21 @@ class FrameExporter {
       // isolate owns the blocking syscall; this measures backpressure
       // plus transferable packing only.
       sw..reset()..start();
-      while (pendingAcks >= _maxFramesInFlight && writerError == null) {
-        ackSlot = Completer<void>();
-        await ackSlot!.future;
+      if (useStdin) {
+        proc.stdin.add(bytes);
+        await proc.stdin.flush();
+      } else {
+        while (pendingAcks >= _maxFramesInFlight && writerError == null) {
+          ackSlot = Completer<void>();
+          await ackSlot!.future;
+        }
+        if (writerError != null) {
+          throw Exception(
+              'Frame writer failed: $writerError\n${errBuf.toString().trim()}');
+        }
+        toWriter!.send(TransferableTypedData.fromList([bytes]));
+        pendingAcks++;
       }
-      if (writerError != null) {
-        throw Exception(
-            'Frame writer failed: $writerError\n${errBuf.toString().trim()}');
-      }
-      toWriter.send(TransferableTypedData.fromList([bytes]));
-      pendingAcks++;
       final double waitMs = sw.elapsedMicroseconds / 1000.0;
       msWait += waitMs;
       totalWait += waitMs;
@@ -709,10 +737,14 @@ class FrameExporter {
     }
 
     try {
-      // Wait for the writer to attach to FFmpeg before rendering.
-      await readyC.future;
-      if (writerError != null) {
-        throw Exception('Writer failed to attach: $writerError');
+      if (fromWriter != null) {
+        writerIsolate =
+            await Isolate.spawn(_fifoWriterMain, (fifoPath, fromWriter.sendPort));
+        toWriter = await portC.future;
+        await readyC.future;
+        if (writerError != null) {
+          throw Exception('Writer failed to attach: $writerError');
+        }
       }
 
       for (int i = 0; i < frameCount; i++) {
@@ -751,10 +783,14 @@ class FrameExporter {
 
       // Tell the writer to close the FIFO once all frames are acked,
       // then wait for FFmpeg to finish the trailing frames.
-      toWriter.send(null);
-      await doneC.future;
-      if (writerError != null) {
-        throw Exception('Frame writer failed during close: $writerError');
+      if (useStdin) {
+        await proc.stdin.close();
+      } else {
+        toWriter!.send(null);
+        await doneC.future;
+        if (writerError != null) {
+          throw Exception('Frame writer failed during close: $writerError');
+        }
       }
 
       // Pipeline complete: every frame rendered, read back, and acked
@@ -774,6 +810,7 @@ class FrameExporter {
       }
 
       final int exitCode = await exitC.future;
+      await stderrDone;
 
       if (exitCode != 0) {
         throw Exception('FFmpeg failed with code $exitCode\n${errBuf.toString().trim()}');
@@ -785,21 +822,20 @@ class FrameExporter {
       print('Export Error: $e');
       inFlight?.frame.dispose();
       await teardown();
+      final bool cancelled = cancelToken?.isCancelled ?? false;
       return ExportResult(
-        success: false, cancelled: false, framesWritten: renderedFrames, outputPath: actualOutputPath,
-        error: e.toString(),
+        success: false, cancelled: cancelled, framesWritten: renderedFrames, outputPath: actualOutputPath,
+        error: cancelled ? null : e.toString(),
       );
     } finally {
+      cancelWhileWriting?.cancel();
       compositor.dispose();
     }
 
     // Success path cleanup: writer already exited via 'done'; FFmpeg
     // already exited; remove the FIFO and close the port.
-    fromWriter.close();
-    try {
-      final File f = File(fifoPath);
-      if (f.existsSync()) f.deleteSync();
-    } catch (_) {}
+    fromWriter?.close();
+    deleteFifo();
 
     // Whole-run performance block for the sidecar.
     ExportPerformance? performance;
@@ -855,7 +891,7 @@ class FrameExporter {
   /// segment uses identical settings, so the concat demuxer
   /// stream-copies them frame-exact.
   List<String> _segmentArgs(
-      String fifoPath, String segmentPath, int chunkFrames,
+      String input, String segmentPath, int chunkFrames,
       {required int fps, required int width, required int height}) {
     return <String>[
       '-y',
@@ -866,7 +902,7 @@ class FrameExporter {
       '-pix_fmt', 'rgba',
       '-s', '${width}x${height}',
       '-framerate', '$fps',
-      '-i', fifoPath,
+      '-i', input,
       '-frames:v', '$chunkFrames',
       '-c:v', 'ffv1',
       '-level', '3',
@@ -988,6 +1024,7 @@ class FrameExporter {
     required bool useNvenc,
     required String h264Codec,
     required String h264Preset,
+    required bool useStdin,
     void Function(int done, int total)? onProgress,
     void Function(String status)? onStatus,
     ExportCancelToken? cancelToken,
@@ -1041,6 +1078,7 @@ class FrameExporter {
       tag: tag,
       workerCount: workerCount,
       progressIntervalMs: _progressIntervalMs,
+      useStdin: useStdin,
     );
 
     void deleteQuietly(String path) {
@@ -1052,8 +1090,8 @@ class FrameExporter {
 
     // --- Phase A: parallel render -> N lossless segments ---
     final SoftBakeResult bake = await pool.run(
-      buildSegmentArgs: (fifo, seg, chunkFrames) => self._segmentArgs(
-        fifo, seg, chunkFrames,
+      buildSegmentArgs: (input, seg, chunkFrames) => self._segmentArgs(
+        input, seg, chunkFrames,
         fps: fps, width: width, height: height,
       ),
       isCancelled: () => cancelToken?.isCancelled ?? false,
@@ -1084,9 +1122,9 @@ class FrameExporter {
       onStatus?.call('Joining Segments...');
       final StringBuffer listBuf = StringBuffer();
       for (final String seg in bake.segmentPaths) {
-        // concat demuxer needs absolute paths, single-quoted.
-        final String abs = File(seg).absolute.path;
-        listBuf.writeln("file '$abs'");
+        // Segments are next to the list. Their generated names are portable
+        // and keep user directory names out of the concat script.
+        listBuf.writeln("file '${File(seg).uri.pathSegments.last}'");
       }
       File(concatListPath).writeAsStringSync(listBuf.toString());
 

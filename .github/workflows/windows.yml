@@ -1,0 +1,40 @@
+name: Windows x64
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.8'
+          channel: stable
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          if (@(Get-Command ffmpeg.exe, ffprobe.exe, ffplay.exe -ErrorAction SilentlyContinue).Count -lt 3) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($program in @('ffmpeg', 'ffprobe', 'ffplay')) {
+            & $program -version | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter test
+      - run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ananogram-windows-x64
+          path: build/windows/x64/runner/Release/
+          if-no-files-found: error
