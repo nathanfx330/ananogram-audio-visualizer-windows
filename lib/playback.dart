@@ -51,10 +51,12 @@ abstract class AudioPlayback {
   bool get isPlaying;
 }
 
-/// Picks the best available subprocess backend, or returns null if
-/// neither paplay nor aplay exists (UI should show playback disabled;
-/// export still works).
+/// Picks the best available subprocess backend for the host.
 Future<AudioPlayback?> createPlayback() async {
+  if (Platform.isWindows) {
+    if (await _binaryExists('ffplay')) return _SubprocessPlayback.ffplay();
+    return null;
+  }
   if (await _binaryExists('paplay')) return _SubprocessPlayback.paplay();
   if (await _binaryExists('aplay')) return _SubprocessPlayback.aplay();
   return null;
@@ -62,7 +64,9 @@ Future<AudioPlayback?> createPlayback() async {
 
 Future<bool> _binaryExists(String name) async {
   try {
-    final ProcessResult r = await Process.run('which', [name]);
+    final ProcessResult r = Platform.isWindows
+        ? await Process.run(name, ['-version'])
+        : await Process.run('which', [name]);
     return r.exitCode == 0;
   } catch (_) {
     return false;
@@ -81,6 +85,19 @@ class _SubprocessPlayback implements AudioPlayback {
   int _generation = 0; // invalidates stale feeder loops
 
   _SubprocessPlayback._(this.backendName, this._buildArgs, this._enumerate);
+
+  factory _SubprocessPlayback.ffplay() {
+    return _SubprocessPlayback._(
+      'ffplay',
+      (rate, _) => [
+        '-nodisp', '-autoexit', '-loglevel', 'error',
+        '-probesize', '32', '-analyzeduration', '1',
+        '-f', 'f32le', '-ar', '$rate', '-ch_layout', 'mono',
+        '-i', 'pipe:0',
+      ],
+      () async => const [PlaybackDevice(id: null, description: 'System Default')],
+    );
+  }
 
   factory _SubprocessPlayback.paplay() {
     return _SubprocessPlayback._(
@@ -131,15 +148,16 @@ class _SubprocessPlayback implements AudioPlayback {
     final int start = startSample.clamp(0, audio.length);
     if (start >= audio.length) return;
 
-    final Process proc = await Process.start(
-      backendName == 'paplay' ? 'paplay' : 'aplay',
-      _buildArgs(sampleRate, device?.id),
-    );
+    final Process proc = await Process.start(backendName, _buildArgs(sampleRate, device?.id));
+    unawaited(proc.stdout.drain<void>());
+    unawaited(proc.stderr.drain<void>());
+    unawaited(proc.stdin.done.then<void>((_) {}, onError: (Object _) {}));
+    if (gen != _generation) {
+      proc.kill();
+      return;
+    }
     _proc = proc;
     _playing = true;
-
-    // Drain stderr so the child never blocks on a full pipe.
-    proc.stderr.drain<void>();
 
     // Feed PCM in chunks, applying volume per chunk. ~92 ms chunks:
     // stop latency is bounded by one chunk + sink buffer.

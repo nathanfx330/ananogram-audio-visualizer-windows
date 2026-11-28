@@ -191,7 +191,7 @@ class SoftBakeResult {
 /// its own transferable wrapping the same bytes).
 class _WorkerConfig {
   final int workerId;
-  final String fifoPath;
+  final String? fifoPath;
   final SendPort reply;
   final String vizName;
   final TransferableTypedData audio;
@@ -246,7 +246,9 @@ int _framesToZero(double rq) {
 ///
 /// Protocol (worker -> pool, via reply):
 ///   ('ready', workerId)
-///     FIFO opened (its ffmpeg attached)
+///     ready to render
+///   (workerId, TransferableTypedData, SendPort)
+///     one raw frame sent to the pool for an FFmpeg stdin write
 ///   ('progress', workerId, framesDoneInChunk)
 ///     throttled
 ///   ('done', workerId, framesRendered, renderMs, writeMs,
@@ -255,25 +257,23 @@ int _framesToZero(double rq) {
 ///     the suppressed-replay cost, warmupMs is the trail-warmup cost,
 ///     workerWallSec is this worker's own real render+write wall
 ///     (excludes replay and warm-up)
-///   'error:<workerId>:<msg>'
+///   `error:<workerId>:<msg>`
 ///     any failure (EPIPE on cancel)
 ///
-/// No inbox: the loop is synchronous blocking writes and cannot
-/// service a port. Cancellation arrives as EPIPE when the pool kills
-/// this worker's ffmpeg.
-void _workerMain(_WorkerConfig cfg) {
+/// Windows workers send a frame and wait for a write acknowledgement.
+/// Linux workers write directly to the FIFO.
+Future<void> _workerMain(_WorkerConfig cfg) async {
   final SendPort reply = cfg.reply;
+  final String? fifoPath = cfg.fifoPath;
+  final ReceivePort? acknowledgements = fifoPath == null ? ReceivePort() : null;
+  final StreamIterator<dynamic>? acks =
+      acknowledgements == null ? null : StreamIterator<dynamic>(acknowledgements);
 
-  RandomAccessFile? raf;
+  RandomAccessFile? fifo;
   try {
-    raf = File(cfg.fifoPath).openSync(mode: FileMode.writeOnly);
-  } catch (e) {
-    reply.send('error:${cfg.workerId}:FIFO open failed: $e');
-    return;
-  }
-  reply.send(('ready', cfg.workerId));
+    if (fifoPath != null) fifo = File(fifoPath).openSync(mode: FileMode.writeOnly);
+    reply.send(('ready', cfg.workerId));
 
-  try {
     final Float32List audio = cfg.audio.materialize().asFloat32List();
 
     final SoftVisualization? viz = softVisualizationFor(cfg.vizName);
@@ -384,11 +384,20 @@ void _workerMain(_WorkerConfig cfg) {
       viz.render(canvas, ctx);
       totalRender += sw.elapsedMicroseconds / 1000.0;
 
-      // Blocking write IS the backpressure: this worker's ffmpeg
-      // parks the isolate when its encode falls behind. The pipe
-      // copies the bytes, so mutating canvas.pixels next frame is safe.
+      // Each worker has at most one frame awaiting FFmpeg's pipe.
       sw..reset()..start();
-      raf.writeFromSync(canvas.pixels);
+      if (fifo != null) {
+        fifo.writeFromSync(canvas.pixels);
+      } else {
+        reply.send((
+          cfg.workerId,
+          TransferableTypedData.fromList([canvas.pixels]),
+          acknowledgements!.sendPort,
+        ));
+        if (!await acks!.moveNext() || acks.current != true) {
+          throw StateError('FFmpeg stopped accepting frames.');
+        }
+      }
       totalWrite += sw.elapsedMicroseconds / 1000.0;
 
       doneInChunk++;
@@ -401,21 +410,24 @@ void _workerMain(_WorkerConfig cfg) {
     }
 
     final double workerWallSec = wall.elapsedMicroseconds / 1e6;
-    raf.closeSync();
+    fifo?.closeSync();
+    fifo = null;
     reply.send(('done', cfg.workerId, chunkLen, totalRender, totalWrite,
         replayMs, warmupMs, workerWallSec));
   } catch (e) {
-    try {
-      raf.closeSync();
-    } catch (_) {}
     reply.send('error:${cfg.workerId}:$e');
+  } finally {
+    try {
+      fifo?.closeSync();
+    } catch (_) {}
+    acknowledgements?.close();
   }
 }
 
 /// The pool. Splits the frame range into N contiguous chunks, spawns
 /// a worker + ffmpeg per chunk, and resolves when every segment is
 /// encoded. The caller supplies a factory that builds the ffmpeg
-/// argument list for one segment given (fifoPath, segmentPath, chunk
+/// argument list for one segment given (input, segmentPath, chunk
 /// frame count) -- this keeps all format/codec knowledge in
 /// frame_exporter.dart. The pool only knows "raw rgba in, segment
 /// file out".
@@ -438,6 +450,7 @@ class SoftBakePool {
 
   final int workerCount;
   final int progressIntervalMs;
+  final bool useStdin;
 
   SoftBakePool({
     required this.width,
@@ -453,7 +466,8 @@ class SoftBakePool {
     required this.tag,
     required this.workerCount,
     required this.progressIntervalMs,
-  });
+    bool? useStdin,
+  }) : useStdin = useStdin ?? Platform.isWindows;
 
   /// Splits [totalFrames] into [n] contiguous chunks as evenly as
   /// possible; the first (totalFrames % n) chunks get one extra
@@ -484,9 +498,9 @@ class SoftBakePool {
   /// Runs the parallel bake.
   ///
   /// [buildSegmentArgs] builds the ffmpeg args for ONE segment:
-  /// given the worker's FIFO path (raw rgba video input), the segment
+  /// given the worker's input (FIFO or stdin), the segment
   /// output path, and the chunk's frame count, it returns a full
-  /// ffmpeg argv that reads rawvideo from the FIFO and writes a
+  /// ffmpeg argv that reads rawvideo and writes a
   /// video-only segment. NO audio (muxed at final concat), and the
   /// codec must be concat-compatible with itself across segments
   /// (it is, by construction -- identical encoder settings, each
@@ -500,7 +514,7 @@ class SoftBakePool {
   /// across workers and throttled per worker.
   Future<SoftBakeResult> run({
     required List<String> Function(
-            String fifoPath, String segmentPath, int chunkFrames)
+            String input, String segmentPath, int chunkFrames)
         buildSegmentArgs,
     required bool Function() isCancelled,
     void Function(int done, int total)? onProgress,
@@ -555,8 +569,20 @@ class SoftBakePool {
     final List<int> perWorkerFrames = List<int>.filled(n, 0);
     String? firstError;
 
-    fromWorkers.listen((dynamic msg) {
-      if (msg is (String, int) && msg.$1 == 'ready') {
+    final List<Process> procs = <Process>[];
+    fromWorkers.listen((dynamic msg) async {
+      if (msg is (int, TransferableTypedData, SendPort)) {
+        final int id = msg.$1;
+        try {
+          final IOSink input = procs[id].stdin;
+          input.add(msg.$2.materialize().asUint8List());
+          await input.flush();
+          msg.$3.send(true);
+        } catch (e) {
+          firstError ??= 'Segment $id FFmpeg stdin: $e';
+          msg.$3.send(false);
+        }
+      } else if (msg is (String, int) && msg.$1 == 'ready') {
         final int id = msg.$2;
         if (!readyC[id].isCompleted) readyC[id].complete();
       } else if (msg is (String, int, int) && msg.$1 == 'progress') {
@@ -579,6 +605,13 @@ class SoftBakePool {
         perWorkerWarmupMs[id] = msg.$7;
         perWorkerWallSec[id] = msg.$8;
         perWorkerDone[id] = msg.$3;
+        if (useStdin) {
+          try {
+            await procs[id].stdin.close();
+          } catch (e) {
+            firstError ??= 'Segment $id FFmpeg stdin close: $e';
+          }
+        }
         if (!doneC[id].isCompleted) doneC[id].complete();
       } else if (msg is String && msg.startsWith('error:')) {
         // Format: error:<workerId>:<message>
@@ -606,7 +639,6 @@ class SoftBakePool {
     });
 
     final List<Isolate> isolates = <Isolate>[];
-    final List<Process> procs = <Process>[];
     final List<Completer<int>> exitC =
         List<Completer<int>>.generate(n, (_) => Completer<int>());
     final List<StringBuffer> errBufs =
@@ -617,7 +649,7 @@ class SoftBakePool {
 
     try {
       // --- Create all FIFOs up front ---
-      for (int i = 0; i < n; i++) {
+      for (int i = 0; !useStdin && i < n; i++) {
         deleteQuietly(fifoPaths[i]);
         final ProcessResult mk = await Process.run('mkfifo', [fifoPaths[i]]);
         if (mk.exitCode != 0) {
@@ -625,14 +657,33 @@ class SoftBakePool {
         }
       }
 
-      // --- Spawn all workers (each blocks opening its FIFO) ---
+      // Start the encoders before spawning the workers that write to them.
+      for (int i = 0; i < n; i++) {
+        final (int, int) chunk = chunks[i];
+        final int chunkFrames = chunk.$2 - chunk.$1;
+        final List<String> args = buildSegmentArgs(
+          useStdin ? 'pipe:0' : fifoPaths[i], segmentPaths[i], chunkFrames,
+        );
+        final Process proc = await Process.start('ffmpeg', args);
+        procs.add(proc);
+        if (useStdin) {
+          unawaited(proc.stdin.done.then<void>((_) {}, onError: (Object _) {}));
+        }
+        final int idx = i;
+        unawaited(proc.exitCode.then((int code) => exitC[idx].complete(code)));
+        unawaited(proc.stdout.drain<void>());
+        proc.stderr
+            .transform(const SystemEncoding().decoder)
+            .listen(errBufs[idx].write);
+      }
+
       for (int i = 0; i < n; i++) {
         final (int, int) chunk = chunks[i];
         final Isolate iso = await Isolate.spawn(
           _workerMain,
           _WorkerConfig(
             workerId: i,
-            fifoPath: fifoPaths[i],
+            fifoPath: useStdin ? null : fifoPaths[i],
             reply: fromWorkers.sendPort,
             vizName: vizName,
             audio: TransferableTypedData.fromList([audio]),
@@ -648,23 +699,6 @@ class SoftBakePool {
           ),
         );
         isolates.add(iso);
-      }
-
-      // --- Start one ffmpeg per segment (releases each worker's open) ---
-      for (int i = 0; i < n; i++) {
-        final (int, int) chunk = chunks[i];
-        final int chunkFrames = chunk.$2 - chunk.$1;
-        final List<String> args =
-            buildSegmentArgs(fifoPaths[i], segmentPaths[i], chunkFrames);
-        final Process proc = await Process.start('ffmpeg', args);
-        procs.add(proc);
-        final int idx = i;
-        unawaited(proc.exitCode.then((int code) {
-          if (!exitC[idx].isCompleted) exitC[idx].complete(code);
-        }));
-        proc.stderr
-            .transform(const SystemEncoding().decoder)
-            .listen(errBufs[idx].write);
       }
 
       onStatus?.call('Rendering & Baking Video (CPU x$n)...');
@@ -689,7 +723,7 @@ class SoftBakePool {
           allDone.then((_) => 'done'),
           Future<Object?>.delayed(const Duration(milliseconds: 100)),
         ]);
-        if (winner == 'done') break;
+        if (winner == 'done' || firstError != null) break;
       }
       if (cancelledOut) {
         int framesSoFar = 0;
@@ -706,7 +740,7 @@ class SoftBakePool {
         throw Exception('Worker failed: $firstError');
       }
 
-      // All FIFOs closed by workers; wait for each ffmpeg to finalize
+      // All input streams are closed; wait for each ffmpeg to finalize
       // its segment.
       onStatus?.call('Finalizing Segments...');
       for (int i = 0; i < n; i++) {
@@ -805,7 +839,7 @@ class SoftBakePool {
         } catch (_) {}
       }
       // 2. Release any worker still blocked opening its FIFO
-      for (int i = 0; i < n; i++) {
+      for (int i = 0; !useStdin && i < isolates.length; i++) {
         if (!readyC[i].isCompleted) {
           try {
             final RandomAccessFile r =
@@ -824,6 +858,7 @@ class SoftBakePool {
       cleanupFifos();
       // 6. Cleanup Segments (Only if the bake failed/was cancelled)
       if (!isSuccess) {
+        await Future.wait(procs.map((p) => p.exitCode));
         cleanupSegments();
       }
     }
